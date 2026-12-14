@@ -1,5 +1,8 @@
 # PHP2Shell — PHP 7.2.15 x86 ZTS (Win32) 会话上传进度 OOM UAF → RCE 复现
 
+[![release](https://img.shields.io/github/v/release/helloyangy/php2shell-php7215-lab)](https://github.com/helloyangy/php2shell-php7215-lab/releases/tag/v1.0.0)
+[![license](https://img.shields.io/github/license/helloyangy/php2shell-php7215-lab)](LICENSE)
+
 > 本地实验复现记录，仅用于自有实验环境的安全研究。目标为早已 EOL 的 PHP 7.2.15 Win32 构建。
 
 ## TL;DR
