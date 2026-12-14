@@ -1,0 +1,14 @@
+# request/response bodies and debugger transcripts (large, run-specific)
+*.body.bin
+*.resp.bin
+*.carrier.bin
+*.run.txt
+*.dbg.out.txt
+*.dbg.err.txt
+*.client.out.txt
+*.client.err.txt
+*.log
+__pycache__/
+
+# keep the published sample carrier
+!evidence/carrier-175B.bin
