@@ -53,10 +53,10 @@ def stop_httpd():
     time.sleep(1.2)
 
 
-def start_httpd():
+def start_httpd(env=None):
     subprocess.Popen(
         [HTTPD, "-d", APACHE.replace("\\", "/"), "-f", CONF],
-        cwd=APACHE, creationflags=0x08000000,
+        cwd=APACHE, creationflags=0x08000000, env=env,
     )
     for _ in range(50):
         time.sleep(0.2)

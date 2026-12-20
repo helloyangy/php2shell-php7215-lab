@@ -12,3 +12,8 @@ __pycache__/
 
 # keep the published sample carrier
 !evidence/carrier-175B.bin
+.gstack/
+
+# phpinfo Environment dumps may contain real secrets; never commit
+win/env_local.json
+win/env_remote.json

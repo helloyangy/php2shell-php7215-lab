@@ -52,20 +52,40 @@ def main():
     if not k32.DebugActiveProcess(pid): print("attach fail",ctypes.get_last_error(),flush=True); return 1
     k32.DebugSetProcessKillOnExit(False); print("attached pid",pid,flush=True)
     ev=ctypes.create_string_buffer(176); hproc=None; base=None; bps={}; waiting=False; tid_ss=None; cur_bp=None
-    hits=0; panics=0; ooms=0; gcs=0; mod_ptr=0; excs=0; leakseen=False; f610=0; glob=0
+    hits=0; panics=0; ooms=0; gcs=0; mod_ptr=0; excs=0; leakseen=False; f610=0; glob=0; heap_ptr=0
     end=time.time()+secs
     def arm(a):
         ob=rd(hproc,a,1)
         if ob and wr(hproc,a,b"\xcc"): bps[a]=ob; return True
         return False
+    def heapdesc(addr):
+        if not addr or not (0x10000 < addr < 0x7fffffff):
+            return ""
+        heap = (addr & ~0x1FFFFF) + 0x40
+        hp = rd(hproc, heap, 0xa8)
+        if len(hp) < 0xa8:
+            return ""
+        return " heap=0x%x used=0x%x real=0x%x limit=0x%x" % (
+            heap, u32(hp, 0x08), u32(hp, 0x88), u32(hp, 0x90))
+
     def dumpglob(tag):
         if not glob: return
-        gd=rd(hproc,glob-0x100,0x280)
-        if len(gd)!=0x280: return
-        print("   ===GLOB %s (ref=0x%x)==="%(tag,glob),flush=True)
-        for o in range(0,0x280,16):
+        gd=rd(hproc,glob,0x140)
+        if len(gd)!=0x140: return
+        print("   ===GLOB %s (base=0x%x mod_data=+0x2c)==="%(tag,glob),flush=True)
+        for o in range(0,0x140,16):
             seg=gd[o:o+16]
-            print("   G[%+04x] %s  %s"%(o-0x100,seg.hex(),''.join(chr(c) if 32<=c<127 else '.' for c in seg)),flush=True)
+            print("   G[+%03x] %s  %s"%(o,seg.hex(),''.join(chr(c) if 32<=c<127 else '.' for c in seg)),flush=True)
+        def p(off): return u32(gd,off)
+        def pbyte(off): return gd[off] if off < len(gd) else 0
+        print("   PSSAVE path=0x%x name=0x%x id=0x%x mod=0x%x mod_data=0x%x status=%d ser=0x%x hsv=%08x type=%x send=%d use_cookie=%d only_cookie=%d len=%x bits=%x" % (
+            p(0x00),p(0x04),p(0x08),p(0x24),p(0x2c),p(0x30),p(0xe0),p(0xe8),p(0xf0),p(0x104),pbyte(0xf9),pbyte(0xfa),p(0xfc),p(0x100)),flush=True)
+        for off,nm in ((0x00,"save_path"),(0x04,"session_name"),(0x08,"id")):
+            q=p(off)
+            if 0x10000<q<0x7fffffff:
+                raw=rd(hproc,q,48)
+                if raw:
+                    print("   PS.%s@0x%x rc=%d type=%d len=%d data=%r"%(nm,q,u32(raw,0),u32(raw,4)&0xff,u32(raw,0xc),rd(hproc,q+0x10,min(u32(raw,0xc),40)) if u32(raw,0xc)<0x1000 else b""),flush=True)
     while time.time()<end:
         if not k32.WaitForDebugEvent(ctypes.byref(ev),300): continue
         code=struct.unpack_from("<I",ev,0)[0]; epid=struct.unpack_from("<I",ev,4)[0]; tid=struct.unpack_from("<I",ev,8)[0]
@@ -77,19 +97,44 @@ def main():
             hf=ctypes.c_void_p(struct.unpack_from("<Q",ev,16)[0]).value; db=struct.unpack_from("<Q",ev,24)[0]; nm=dllname(hf) if hf else ""
             if nm and nm.lower().endswith("php7ts.dll") and base is None:
                 base=db; print("php7ts.dll base=0x%x"%base,flush=True)
-                print("arm s_open=%r gc=%r oom=%r urlenc=%r panic=%r thunk=%r track=%r reset=%r sc=%r rshut=%r sread=%r"%(arm(base+0x174690),arm(base+0x40e300),arm(base+0x40e892),arm(base+0x217130),arm(base+0x40e822),arm(base+0x4a610),arm(base+0x178b80),arm(base+0x177c00),arm(base+0x178cf0),arm(base+0x1796c0),arm(base+0x1748b0)),flush=True)
+                print("arm s_open=%r gc=%r oom=%r urlenc=%r panic=%r thunk=%r track=%r reset=%r sc=%r rshut=%r sread=%r zif=%r exec=%r"%(arm(base+0x174690),arm(base+0x40e300),arm(base+0x40e892),arm(base+0x217130),arm(base+0x40e822),arm(base+0x4a610),arm(base+0x178b80),arm(base+0x177c00),arm(base+0x178cf0),arm(base+0x1796c0),arm(base+0x1748b0),arm(base+0x1c9050),arm(base+0x1c9be0)),flush=True)
         elif code==EXCEPTION_DEBUG_EVENT:
             ecode=struct.unpack_from("<I",ev,16)[0]; eaddr=struct.unpack_from("<Q",ev,32)[0]&0xFFFFFFFF
-            if ecode in (EXCEPTION_BREAKPOINT,0x4000001F) and eaddr in bps and hproc:
+            if ecode in (EXCEPTION_BREAKPOINT,0x4000001F) and (not waiting) and eaddr in bps and hproc:
                 h,b=getctx(tid)
                 if b is not None:
                     v=ctxvals(b); esp=v["esp"]
-                    if eaddr==base+0x174690:
+                    if eaddr==base+0x1c9050:
+                        ed=struct.unpack_from("<I",rd(hproc,esp+4,4),0)[0]
+                        rv=struct.unpack_from("<I",rd(hproc,esp+8,4),0)[0]
+                        ret=struct.unpack_from("<I",rd(hproc,esp,4),0)[0]
+                        print("ZIF_SYSTEM tid=%d ed=0x%x rv=0x%x ret=php7ts+0x%x t=%.3f"%(tid,ed,rv,ret-base if base and base<=ret<base+0x600000 else 0,time.time()),flush=True)
+                        if 0x10000<ed<0x7fffffff:
+                            ebytes=rd(hproc,ed,0x80)
+                            print("   edmem="+ebytes.hex(),flush=True)
+                            arg=ed+0x30
+                            argv=u32(rd(hproc,arg,16),0)
+                            print("   argzval=0x%x val=0x%x type=0x%x"%(arg,argv,u32(rd(hproc,arg+8,8),0)),flush=True)
+                            if 0x10000<argv<0x7fffffff:
+                                sb=rd(hproc,argv,0x40)
+                                ln=u32(sb,0x0c)
+                                print("   str=0x%x rc=%d type=%d len=%d data=%r"%(argv,u32(sb,0),u32(sb,4)&0xff,ln,rd(hproc,argv+0x10,min(ln,32)) if ln<0x1000 else b""),flush=True)
+                    elif eaddr==base+0x1c9be0:
+                        ed=struct.unpack_from("<I",rd(hproc,esp+4,4),0)[0]
+                        rv=struct.unpack_from("<I",rd(hproc,esp+8,4),0)[0]
+                        ret=struct.unpack_from("<I",rd(hproc,esp,4),0)[0]
+                        print("PHP_EXEC_EX tid=%d ed=0x%x rv=0x%x ret=php7ts+0x%x"%(tid,ed,rv,ret-base if base and base<=ret<base+0x600000 else 0),flush=True)
+                    elif eaddr==base+0x174690:
                         p1=struct.unpack_from("<I",rd(hproc,esp+4,4),0)[0]; mod_ptr=p1
-                        glob=p1
+                        glob=p1-0x2c
                         dumpglob("S_OPEN")
                         cur=struct.unpack_from("<I",rd(hproc,p1,4),0)[0]
-                        print("S_OPEN t=%.3f tid=%d param_1=0x%x mod_data=0x%x"%(time.time(),tid,p1,cur),flush=True)
+                        hs=""
+                        if heap_ptr:
+                            hp=rd(hproc,heap_ptr,0xa8)
+                            if len(hp)>=0xa8:
+                                hs=" used=0x%x real=0x%x limit=0x%x"%(u32(hp,8),u32(hp,0x88),u32(hp,0x90))
+                        print("S_OPEN t=%.3f tid=%d param_1=0x%x mod_data=0x%x%s"%(time.time(),tid,p1,cur,hs),flush=True)
                         raw=rd(hproc,esp,0x100)
                         fr=[]
                         for k in range(4,0x100,4):
@@ -151,12 +196,22 @@ def main():
                             print("   E8page=%d off=0x%x%s"%(e8>>12&0x1ff,e8&0xfff,pagedesc(hproc,e8)),flush=True)
                     elif eaddr in (base+0x178b80,base+0x177c00,base+0x178cf0,base+0x1796c0):
                         tag={base+0x178b80:"TRACK_INIT",base+0x177c00:"RESET_ID",base+0x178cf0:"SEND_COOKIE",base+0x1796c0:"RSHUTDOWN"}[eaddr]
+                        dumpglob(tag)
                         ret=u32(rd(hproc,esp,4),0)
                         cur=u32(rd(hproc,mod_ptr,4),0) if mod_ptr else 0
                         idp=u32(rd(hproc,mod_ptr-0x24,4),0) if mod_ptr else 0
                         e8=u32(rd(hproc,mod_ptr+0xbc,4),0) if mod_ptr else 0
                         e8t=u32(rd(hproc,mod_ptr+0xc4,4),0)&0xff if mod_ptr else 0
-                        print("%s tid=%d ret=+%x id=0x%x mod=0x%x E8=0x%x t=%d"%(tag,tid,ret-base,idp,cur,e8,e8t),flush=True)
+                        hs=""
+                        if heap_ptr:
+                            hp=rd(hproc,heap_ptr,0xa8)
+                            if len(hp)>=0xa8:
+                                hs=" used=0x%x real=0x%x limit=0x%x"%(u32(hp,8),u32(hp,0x88),u32(hp,0x90))
+                        if not hs and cur:
+                            hs = heapdesc(cur)
+                        elif not hs:
+                            hs = heapdesc(e8)
+                        print("%s tid=%d ret=+%x id=0x%x mod=0x%x E8=0x%x t=%d%s"%(tag,tid,ret-base,idp,cur,e8,e8t,hs),flush=True)
                         if 0x10000<e8<0x7fffffff:
                             print("   E8mem="+rd(hproc,e8,32).hex(),flush=True)
                             print("   E8map"+pagedesc(hproc,e8),flush=True)
@@ -164,6 +219,8 @@ def main():
                             b0=rd(hproc,idp,0x20)
                             if len(b0)>=0x20:
                                 print("   IDstr=%s len=%d data=%r"%(b0.hex(),u32(b0,0xc),rd(hproc,idp+0x10,40).split(b'\0')[0][:40]),flush=True)
+                                print("   IDmap"+pagedesc(hproc,idp),flush=True)
+                                print("   IDregion="+rd(hproc,idp-0x20,0x60).hex(),flush=True)
                     elif eaddr==base+0x40e822:
                         panics+=1; ret=u32(rd(hproc,esp,4),0); pl=u32(rd(hproc,esp+4,4),0)
                         print("PANIC#%d tid=%d ret=php7ts+0x%x msg=0x%x %r"%(panics,tid,ret-base,pl,rd(hproc,pl,64).split(b"\0")[0]),flush=True)
@@ -172,6 +229,12 @@ def main():
                         if mod_ptr:
                             cur=u32(rd(hproc,mod_ptr,4),0)
                             print("   PS(mod_data)=0x%x"%cur,flush=True)
+                            e8=u32(rd(hproc,mod_ptr+0xbc,4),0)
+                            e8t=u32(rd(hproc,mod_ptr+0xc4,4),0)&0xff
+                            print("   E8=0x%x t=%d"%(e8,e8t),flush=True)
+                            if 0x10000<e8<0x7fffffff:
+                                print("   E8mem="+rd(hproc,e8,32).hex(),flush=True)
+                                print("   E8map"+pagedesc(hproc,e8),flush=True)
                             if cur:
                                 st=rd(hproc,cur,0x1c)
                                 if len(st)<0x1c: st=st+b"\0"*(0x1c-len(st))
@@ -187,6 +250,12 @@ def main():
                         if mod_ptr:
                             cur=u32(rd(hproc,mod_ptr,4),0)
                             print("   PS(mod_data)=0x%x"%cur,flush=True)
+                            e8=u32(rd(hproc,mod_ptr+0xbc,4),0)
+                            e8t=u32(rd(hproc,mod_ptr+0xc4,4),0)&0xff
+                            print("   E8=0x%x t=%d"%(e8,e8t),flush=True)
+                            if 0x10000<e8<0x7fffffff:
+                                print("   E8mem="+rd(hproc,e8,32).hex(),flush=True)
+                                print("   E8map"+pagedesc(hproc,e8),flush=True)
                             if cur:
                                 st=rd(hproc,cur,0x1c)
                                 print("   struct="+" ".join("%08x"%struct.unpack_from("<I",st,k)[0] for k in range(0,0x1c,4)),flush=True)
@@ -210,6 +279,7 @@ def main():
                             hp=rd(hproc,heap,0xa8)
                             if len(hp)>=0xa8:
                                 sz,rs,lim=struct.unpack_from("<I",hp,0x08)[0],struct.unpack_from("<I",hp,0x88)[0],struct.unpack_from("<I",hp,0x90)[0]
+                                heap_ptr=heap
                                 mc=struct.unpack_from("<I",hp,0x9c)[0]
                                 print("   size=0x%x real=0x%x limit=0x%x main_chunk=0x%x"%(sz,rs,lim,mc),flush=True)
                                 if 0x10000<mc<0x7fffffff:
@@ -220,7 +290,24 @@ def main():
                     elif eaddr==base+0x217130:
                         a1=struct.unpack_from("<I",rd(hproc,esp+4,4),0)[0]; a2=struct.unpack_from("<I",rd(hproc,esp+8,4),0)[0]
                         ret=struct.unpack_from("<I",rd(hproc,esp,4),0)[0]; hits+=1
-                        print("HIT#%d tid=%d val=0x%x len=%d ret=php7ts+0x%x"%(hits,tid,a1,a2,ret-base),flush=True)
+                        idp=u32(rd(hproc,glob+8,4),0) if glob else 0
+                        if 0x10000<idp<0x7fffffff:
+                            idb=rd(hproc,idp,32)
+                            idlen=u32(idb,0xc)
+                            print("   URLCALL PS.id=0x%x rc=%d type=%d len=%d data=%r"%(
+                                idp,u32(idb,0),u32(idb,4)&0xff,idlen,rd(hproc,idp+0x10,min(idlen,48)) if idlen<0x1000 else b""),flush=True)
+                            if idlen>0x100:
+                                print("   IDmap"+pagedesc(hproc,idp),flush=True)
+                                print("   IDregion="+rd(hproc,idp-0x20,0x60).hex(),flush=True)
+                        hs=""
+                        if heap_ptr:
+                            hp=rd(hproc,heap_ptr,0xa8)
+                            if len(hp)>=0xa8:
+                                hs=" used=0x%x real=0x%x limit=0x%x"%(u32(hp,8),u32(hp,0x88),u32(hp,0x90))
+                        if not hs:
+                            modv = u32(rd(hproc,glob+0x2c,4),0) if glob else 0
+                            hs = heapdesc(modv)
+                        print("HIT#%d tid=%d val=0x%x len=%d ret=php7ts+0x%x%s"%(hits,tid,a1,a2,ret-base,hs),flush=True)
                         if a2>8000: leakseen=True
                         if 0<a2<0x100000 and a1: print("   bytes="+rd(hproc,a1,min(a2,32)).hex(),flush=True)
                         if leakseen and glob:
@@ -237,9 +324,11 @@ def main():
                             print("F610#%d tid=%d ret=php7ts+%s p=0x%x *p=0x%x"%(f610,tid,("0x%x"%(ret-base)) if base<=ret<base+0x600000 else "?",p,pv),flush=True)
                             raw=rd(hproc,esp,0x30)
                             print("   stk="+" ".join("%08x"%u32(raw,k) for k in range(0,len(raw),4)),flush=True)
-                    wr(hproc,eaddr,bps[eaddr]); struct.pack_into("<I",b,184,eaddr)
-                    struct.pack_into("<I",b,192,v["eflags"]|0x100); k32.Wow64SetThreadContext(h,b)
-                    waiting=True; tid_ss=tid; cur_bp=eaddr
+                    orig=bps.pop(eaddr)
+                    wr(hproc,eaddr,orig)
+                    struct.pack_into("<I",b,184,eaddr)
+                    k32.Wow64SetThreadContext(h,b)
+                    waiting=False; cur_bp=None
                 cont=DBG_CONTINUE
             elif ecode in (EXCEPTION_SINGLE_STEP,0x4000001E) and waiting and tid==tid_ss:
                 h,b=getctx(tid)
@@ -272,7 +361,10 @@ def main():
                             a=struct.unpack_from("<I",raw2,k)[0]
                             if base and base<=a<base+0x600000: fr.append("[%02x]+%x"%(k,a-base))
                         print("   frames="+" ".join(fr),flush=True)
-                cont=DBG_EXCEPTION_NOT_HANDLED if ecode==EXCEPTION_BREAKPOINT else DBG_CONTINUE
+                # Pass real faults back to the process. Continuing an access
+                # violation with DBG_CONTINUE re-executes the faulting
+                # instruction forever and floods the debugger loop.
+                cont=DBG_EXCEPTION_NOT_HANDLED
         elif code==EXIT_PROCESS:
             ecode=struct.unpack_from("<I",ev,16)[0]
             print("EXIT_PROCESS pid=%d exitcode=0x%08x t=%.3f"%(epid,ecode,time.time()),flush=True)
@@ -283,3 +375,4 @@ def main():
     print("detached hits=%d ooms=%d gcs=%d excs=%d"%(hits,ooms,gcs,excs),flush=True)
     return 0
 if __name__=="__main__": sys.exit(main())
+
