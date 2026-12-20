@@ -1,0 +1,43 @@
+Define SRVROOT "@APACHE@"
+ServerRoot "${SRVROOT}"
+Listen 127.0.0.1:8080
+ServerName localhost:8080
+LoadModule access_compat_module modules/mod_access_compat.so
+LoadModule alias_module modules/mod_alias.so
+LoadModule authz_core_module modules/mod_authz_core.so
+LoadModule authz_host_module modules/mod_authz_host.so
+LoadModule autoindex_module modules/mod_autoindex.so
+LoadModule dir_module modules/mod_dir.so
+LoadModule env_module modules/mod_env.so
+LoadModule log_config_module modules/mod_log_config.so
+LoadModule mime_module modules/mod_mime.so
+LoadModule setenvif_module modules/mod_setenvif.so
+LoadFile "@PHP@/php7ts.dll"
+LoadModule php7_module "@PHP@/php7apache2_4.dll"
+<IfModule php7_module>
+ PHPIniDir "@PHP@"
+</IfModule>
+ThreadsPerChild 1
+MaxConnectionsPerChild 0
+PidFile "logs/httpd-lab.pid"
+ErrorLog "logs/error.log"
+LogLevel warn
+DocumentRoot "@HTDOCS@"
+<Directory />
+ AllowOverride none
+ Require all denied
+</Directory>
+<Directory "@HTDOCS@">
+ Options FollowSymLinks
+ AllowOverride All
+ Require all granted
+</Directory>
+<IfModule dir_module>
+ DirectoryIndex index.html index.php
+</IfModule>
+<FilesMatch "\.php$">
+ SetHandler application/x-httpd-php
+</FilesMatch>
+TypesConfig conf/mime.types
+LogFormat "%t %a %r %>s %B %D" redline
+CustomLog "logs/access-lab.log" redline

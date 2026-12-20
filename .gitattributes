@@ -1,0 +1,3 @@
+*.bin binary
+*.raw binary
+*.dll binary
